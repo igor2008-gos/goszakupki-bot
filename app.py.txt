@@ -1,0 +1,319 @@
+import requests
+import feedparser
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+import threading
+import time
+import sqlite3
+
+# =======================
+# TELEGRAM
+# =======================
+ import os
+
+TOKEN = os.getenv("8511305203:AAGFjGi-VhX56uQVFFCdrXuMeYasOKhui_Q")
+CHAT_ID = os.getenv("8663945852")
+
+def send_telegram(message, keyboard=None):
+    urls = [
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+    ]
+
+    data = {
+        "chat_id": CHAT_ID,
+        "text": message
+    }
+
+    if keyboard:
+        data["reply_markup"] = keyboard
+
+    for i in range(5):
+        for url in urls:
+            try:
+                r = requests.post(url, json=data, timeout=20)
+                print("TG OK:", r.text)
+                return
+            except Exception as e:
+                print(f"TG ERROR (try {i+1}):", e)
+        time.sleep(3)
+
+    print("TG FAIL")
+
+# =======================
+# APP
+# =======================
+app = FastAPI()
+
+conn = sqlite3.connect("tenders.db", check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS tenders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT,
+    budget INTEGER
+)
+""")
+conn.commit()
+
+seen_titles = set()
+KEYWORDS = ["сервер", "it", "компьютер", "разработка", "сайт", "программа"]
+last_update_id = 0
+
+print("🚀 APP STARTED")
+
+# =======================
+# AI ФИЛЬТР
+# =======================
+def is_good_tender(title):
+    title = title.lower()
+    return any(word in title for word in KEYWORDS)
+
+# =======================
+# ПАРСИНГ
+# =======================
+def parse_tenders():
+    print("RSS PARSE START")
+
+    url = "https://zakupki.gov.ru/epz/order/quicksearch/rss.html?searchString="
+
+    try:
+        feed = feedparser.parse(url, request_headers={"User-Agent": "Mozilla/5.0"})
+    except Exception as e:
+        print("PARSING ERROR:", e)
+        return []
+
+    parsed = []
+
+    for entry in feed.entries[:5]:
+        title = entry.title
+
+        if not is_good_tender(title):
+            continue
+
+        #if title in seen_titles:
+          # continue
+
+        parsed.append({
+            "title": title,
+            "budget": 0
+        })
+
+    if not parsed:
+        print("RSS EMPTY → fallback")
+        parsed = [
+            {"title": "Закупка серверов", "budget": 1000000},
+            {"title": "Поставка ноутбуков", "budget": 500000},
+        ]
+
+    print("RSS FOUND:", len(parsed))
+    return parsed
+
+# =======================
+# API
+# =======================
+@app.get("/")
+def root():
+    return {"message": "WORKS"}
+
+@app.get("/tenders")
+def get_tenders():
+    cursor.execute("SELECT id, title, budget FROM tenders ORDER BY id DESC")
+    rows = cursor.fetchall()
+
+    return [{"id": r[0], "title": r[1], "budget": r[2]} for r in rows]
+
+@app.get("/best")
+def best_tender():
+    cursor.execute("SELECT title, budget FROM tenders ORDER BY budget DESC LIMIT 1")
+    row = cursor.fetchone()
+
+    if not row:
+        return {"message": "Нет тендеров"}
+
+    return {"title": row[0], "budget": row[1]}
+
+@app.get("/parse")
+def run_parse():
+    new = parse_tenders()
+    added = 0
+
+    for t in new:
+        if t["title"] not in seen_titles:
+            seen_titles.add(t["title"])
+
+            cursor.execute(
+                "INSERT INTO tenders (title, budget) VALUES (?, ?)",
+                (t["title"], t["budget"])
+            )
+            conn.commit()
+
+            send_telegram(f"📡 Новый тендер: {t['title']}")
+            added += 1
+
+    return {"added": added}
+
+# =======================
+# TELEGRAM BOT
+# =======================
+@app.get("/telegram")
+def telegram():
+    global last_update_id
+
+    url = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
+
+    try:
+        r = requests.get(url, timeout=10)
+        data = r.json()
+    except Exception as e:
+        print("TG ERROR:", e)
+        return {"error": "telegram failed"}
+
+    for update in data.get("result", []):
+        if update["update_id"] <= last_update_id:
+            continue
+
+        last_update_id = update["update_id"]
+
+        if "message" in update:
+            text = update["message"].get("text", "")
+
+            if text == "/start":
+                keyboard = {
+                    "keyboard": [
+                        ["📄 Тендеры", "🏆 Лучший"],
+                        ["📡 Парсинг", "🔍 IT тендеры"]
+                    ],
+                    "resize_keyboard": True
+                }
+
+                send_telegram("🤖 Выбери действие:", keyboard)
+
+            elif text == "📄 Тендеры":
+                cursor.execute("SELECT title, budget FROM tenders ORDER BY id DESC LIMIT 5")
+                rows = cursor.fetchall()
+
+                if not rows:
+                    send_telegram("Нет тендеров")
+                else:
+                    msg = "\n".join([f"{r[0]} — {r[1]}" for r in rows])
+                    send_telegram(msg)
+
+            elif text == "🏆 Лучший":
+                cursor.execute("SELECT title, budget FROM tenders ORDER BY budget DESC LIMIT 1")
+                row = cursor.fetchone()
+
+                if row:
+                    send_telegram(f"🏆 {row[0]} | {row[1]}")
+                else:
+                    send_telegram("Нет тендеров")
+
+            elif text == "📡 Парсинг":
+                new = parse_tenders()
+                added = 0
+
+                for t in new:
+                    if t["title"] not in seen_titles:
+                        seen_titles.add(t["title"])
+
+                        cursor.execute(
+                            "INSERT INTO tenders (title, budget) VALUES (?, ?)",
+                            (t["title"], t["budget"])
+                        )
+                        conn.commit()
+
+                        send_telegram(f"📡 {t['title']}")
+                        added += 1
+
+                send_telegram(f"Добавлено: {added}")
+
+            elif text == "🔍 IT тендеры":
+                cursor.execute("SELECT title FROM tenders ORDER BY id DESC LIMIT 20")
+                rows = cursor.fetchall()
+
+                filtered = [
+                    r[0] for r in rows
+                    if any(k in r[0].lower() for k in KEYWORDS)
+                ]
+
+                if not filtered:
+                    send_telegram("Нет IT тендеров")
+                else:
+                    send_telegram("\n".join(filtered[:5]))
+
+    return {"ok": True}
+
+# =======================
+# UI
+# =======================
+@app.get("/ui", response_class=HTMLResponse)
+def ui():
+    return """
+    <html>
+    <body>
+        <h1>🛒 Госзакупки</h1>
+
+        <button onclick="load()">📄 Показать</button>
+        <button onclick="parse()">📡 Парсинг</button>
+
+        <div id="list"></div>
+
+        <script>
+        async function load() {
+            let res = await fetch('/tenders');
+            let data = await res.json();
+
+            let html = "";
+            data.forEach(t => {
+                html += `<p>${t.title}</p>`;
+            });
+
+            document.getElementById('list').innerHTML = html;
+        }
+
+        async function parse() {
+            let res = await fetch('/parse');
+            let data = await res.json();
+
+            alert("Добавлено: " + data.added);
+        }
+        </script>
+    </body>
+    </html>
+    """
+
+# =======================
+# АВТОПАРСИНГ
+# =======================
+def auto_parse():
+    while True:
+        print("AUTO PARSE...")
+        new = parse_tenders()
+
+        for t in new:
+            if t["title"] not in seen_titles:
+                seen_titles.add(t["title"])
+
+                cursor.execute(
+                    "INSERT INTO tenders (title, budget) VALUES (?, ?)",
+                    (t["title"], t["budget"])
+                )
+                conn.commit()
+
+                send_telegram(f"📡 Авто: {t['title']}")
+
+        time.sleep(60)
+
+threading.Thread(target=auto_parse, daemon=True).start()
+ def auto_telegram():
+    time.sleep(5)  # ждем запуск сервера
+
+    while True:
+        try:
+            r = requests.get("http://127.0.0.1:8000/telegram", timeout=5)
+            print("AUTO TG:", r.status_code)
+        except Exception as e:
+            print("AUTO TG ERROR:", e)
+
+        time.sleep(3)
